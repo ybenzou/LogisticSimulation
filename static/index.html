@@ -1,0 +1,436 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>Mesa × Mapbox 多车 · 多路线仿真</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <!-- Mapbox GL JS -->
+  <link href="https://api.mapbox.com/mapbox-gl-js/v3.5.1/mapbox-gl.css" rel="stylesheet" />
+  <script src="https://api.mapbox.com/mapbox-gl-js/v3.5.1/mapbox-gl.js"></script>
+  <!-- Turf.js（距离/切片/量算/速度） -->
+  <script src="https://cdn.jsdelivr.net/npm/@turf/turf@7/turf.min.js"></script>
+
+  <style>
+    html, body { margin:0; padding:0; height:100%; }
+    #map { position:absolute; top:0; bottom:0; width:100%; }
+    .panel {
+      position: absolute; z-index: 3; top: 12px; right: 12px;
+      background: rgba(255,255,255,0.96); border-radius: 14px; padding: 12px 14px;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.18); font-family: system-ui, -apple-system, Segoe UI, Roboto;
+      width: 560px; border: 1px solid rgba(17,17,17,.06);
+    }
+    .panel h1 { margin: 0 0 6px 0; font-size: 16px; line-height: 1.3; font-weight: 800; color: #111; }
+    .panel .sub { font-size:12px; opacity:.75; margin-bottom:10px }
+    .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:8px }
+    .row label { font-size:12px; color:#444; }
+    .row input { width: 80px; padding:6px 8px; border-radius:10px; border:1px solid #e5e7eb; outline:none; background:#fff; font-weight:600; }
+    .panel button { border: 0; border-radius: 10px; padding: 8px 12px; cursor: pointer; background: #0b5fff; color: #fff; font-weight: 800; box-shadow: 0 4px 12px rgba(11,95,255,.25); }
+    .panel button#reset { background:#111; box-shadow: 0 4px 12px rgba(0,0,0,.25); }
+    .stats { font-size:12px; color:#222; margin-top: 4px; display: grid; gap:4px }
+    .legend { display:flex; gap:10px; align-items:center; margin-top:8px; font-size:12px; color:#444; flex-wrap: wrap; }
+    .dot { width:10px; height:10px; border-radius:50% }
+    .truck { width: 32px; height: 32px; transform-origin: center center; filter: drop-shadow(0 2px 6px rgba(0,0,0,.25)); }
+    .poi-label { background: #fff; border: 2px solid #111; border-radius: 8px; padding: 4px 8px; font-size: 12px; font-weight: 800; color: #111; box-shadow: 0 3px 10px rgba(0,0,0,.22); white-space: nowrap; }
+    .table-wrap { margin-top: 10px; border: 1px solid #e5e7eb; border-radius: 10px; overflow: hidden; max-height: 44vh; overflow-y: auto; background: #fff; }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    thead th { position: sticky; top: 0; background: #f3f4f6; z-index: 1; text-align: left; padding: 8px; border-bottom: 1px solid #e5e7eb; font-weight: 800; color: #111; white-space: nowrap; }
+    tbody td { padding: 6px 8px; border-bottom: 1px solid #f1f5f9; white-space: nowrap; color: #111; }
+    tbody tr:nth-child(odd) td { background: #fafafa; }
+    .td-center { text-align:center; }
+    .note { font-size: 11px; color:#666; margin-top:6px }
+    .badge { display:inline-block; padding:2px 6px; border-radius:8px; font-size:11px; font-weight:700; }
+    .badge.ok { background:#ecfdf5; color:#047857; }
+    .badge.warn { background:#fff7ed; color:#9a3412; }
+    .err { color:#b91c1c; font-size:12px; margin-top:6px; display:none; }
+    .err.show { display:block; }
+  </style>
+</head>
+<body>
+  <div id="map"></div>
+
+  <div class="panel">
+    <h1>Mesa × Mapbox 多车 · 多路线仿真</h1>
+    <div class="sub">
+      江门 → 香港韦竣（中转） → 蓝田 · 主路线 + HZMB + 5 条韦竣→蓝田备选
+      <span id="backendMode" class="badge warn" title="若多路线接口不可用则自动回退为单路线">单路线（待检测）</span>
+    </div>
+
+    <div class="row">
+      <label>速度(km/h)</label><input id="speed" type="number" value="60" min="5" max="120" step="5">
+      <label>步长(s)</label><input id="dt" type="number" value="0.2" min="0.05" max="1" step="0.05">
+      <button id="apply">应用</button>
+      <button id="reset">重置</button>
+    </div>
+
+    <div class="stats">
+      <div id="simtime">时间：-</div>
+      <div id="counts">车辆：-</div>
+      <div id="errMsg" class="err"></div>
+    </div>
+
+    <div class="legend">
+      <div class="dot" style="background:#0b5fff"></div><span>主路线（蓝实线）</span>
+      <div class="dot" style="background:#0b5fff"></div><span>备选路线（蓝虚线）</span>
+      <div class="dot" style="background:#ff9800"></div><span>卸货中</span>
+      <div class="dot" style="background:#5cf673"></div><span>韦竣等待</span>
+      <div class="dot" style="background:#9aa3af"></div><span>已完成</span>
+    </div>
+    <div class="note">备注：若后端未升级支持 <code>/load_routes</code>，前端会自动回退至 <code>/load_route</code>（单线路），仍可看到车辆与表格。</div>
+
+    <!-- 车辆信息表 -->
+    <div class="table-wrap">
+      <table id="truckTable">
+        <thead>
+          <tr>
+            <th class="td-center">车辆</th>
+            <th>出发时间</th>
+            <th>当前速度</th>
+            <th>平均速度</th>
+            <th>等待时间</th>
+            <th>到达时间</th>
+            <th>卸货时间</th>
+            <th>完成时间</th>
+          </tr>
+        </thead>
+        <tbody id="truckTbody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <script>
+    mapboxgl.accessToken = 'pk.eyJ1IjoieXVhbmJlbiIsImEiOiJjbWViMHpnN3YweTdiMmpweGZmY3hwbGFoIn0.0vk5_ytautxcn_uXeUQoDA';
+
+    const map = new mapboxgl.Map({
+      container: 'map',
+      style: 'mapbox://styles/mapbox/navigation-day-v1',
+      center: [114.0, 22.45],
+      zoom: 8
+    });
+
+    // 运行态
+    let POIS = null; let start, wp, end;
+    let routeBase = null;              // 主路线（江门→韦竣→蓝田）- geometry
+    let leg0HZMB = null;               // 江门→（HZMB珠海口岸）→韦竣 - geometry
+    let leg1Alts = [];                 // 韦竣→蓝田（5条）- geometry[]
+    let timer = null;
+
+    const truckMarkers = new Map();
+    const telem = new Map();
+
+    // 小工具
+    const $ = (id)=>document.getElementById(id);
+    function showError(msg){ const el=$('errMsg'); el.textContent=msg; el.classList.add('show'); }
+    function clearError(){ const el=$('errMsg'); el.textContent=''; el.classList.remove('show'); }
+
+    function statusColor(s){
+      if (s==='waiting') return '#5cf673';
+      if (s==='enroute') return '#0b5fff';
+      if (s==='unloading') return '#ff9800';
+      if (s==='done') return '#9aa3af';
+      return '#9aa3af';
+    }
+    function truckSVG(color, gid){
+      return `<svg class="truck" viewBox="0 0 64 64">
+        <defs><linearGradient id="${gid}" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0" stop-color="${color}"/><stop offset="1" stop-color="${color}"/>
+        </linearGradient></defs>
+        <rect x="12" y="10" rx="8" ry="8" width="40" height="44" fill="url(#${gid})" stroke="#0f2f6e" stroke-width="2"/>
+        <rect x="18" y="14" rx="6" ry="6" width="28" height="16" fill="#eaf2ff" stroke="#0f2f6e" stroke-width="2"/>
+        <circle cx="20" cy="56" r="6" fill="#222"/><circle cx="44" cy="56" r="6" fill="#222"/>
+        <rect x="30" y="0" width="4" height="12" fill="${color}"/>
+      </svg>`;
+    }
+    function lngLatOffset(lon, lat, dx_m, dy_m){
+      const latRad=lat*Math.PI/180;
+      const dLon=dx_m/(111320*Math.cos(latRad));
+      const dLat=dy_m/110540;
+      return [lon+dLon, lat+dLat];
+    }
+    function kmBetween(lon1, lat1, lon2, lat2){
+      return turf.distance(turf.point([lon1, lat1]), turf.point([lon2, lat2]), { units:'kilometers' });
+    }
+
+    // 地图源/图层（全部蓝色 + 全部实线）
+    function ensureSources(){
+    const BLUE = '#0b5fff';
+    // 仍保留主线更粗、其余略细；需要全部同粗可把 3 改成 7
+    const defs = [
+        ['route-main', 7],
+        ['route-leg0hzmb', 3],
+        ['route-alt1', 3],
+        ['route-alt2', 3],
+        ['route-alt3', 3],
+        ['route-alt4', 3],
+        ['route-alt5', 3],
+    ];
+
+    for (const [id, width] of defs){
+        // 1) 确保有 source
+        if (!map.getSource(id)){
+        map.addSource(id, {
+            type: 'geojson',
+            data: { type:'Feature', geometry:{ type:'LineString', coordinates: [] } }
+        });
+        }
+
+        // 2) 若已存在旧图层（可能带虚线），移除后用“实线”重建
+        if (map.getLayer(id)) map.removeLayer(id);
+
+        map.addLayer({
+        id,
+        type: 'line',
+        source: id,
+        layout: { 'line-cap':'round', 'line-join':'round' },
+        paint: {
+            'line-width': width,
+            'line-color': BLUE
+            // 不再设置 line-dasharray，即为实线
+        }
+        });
+    }
+    }
+
+
+    // 后端 POIs
+    async function fetchPOIs(){
+      const r = await fetch('/pois');
+      const d = await r.json();
+      if(!d.ok) throw new Error('获取 POIs 失败');
+      POIS = d.pois; start = POIS[0]; wp = POIS[1]; end = POIS[2];
+    }
+    
+    function addPOIMarkers(){
+      for (const poi of [start, wp, end]){
+        const el = document.createElement('div'); el.className='poi-label'; el.innerText=poi.name;
+        new mapboxgl.Marker({ element: el }).setLngLat([poi.lon, poi.lat]).addTo(map);
+      }
+    }
+
+    // Directions 辅助
+    async function routeByCoords(coords){
+      const path = coords.map(c => `${c[0]},${c[1]}`).join(';');
+      const url = new URL(`https://api.mapbox.com/directions/v5/mapbox/driving-traffic/${path}`);
+      url.searchParams.set('geometries','geojson');
+      url.searchParams.set('overview','full');
+      url.searchParams.set('access_token', mapboxgl.accessToken);
+      const res = await fetch(url);
+      const json = await res.json();
+      if (!json.routes || !json.routes.length) throw new Error('Directions 为空');
+      return json.routes[0].geometry;
+    }
+
+    // 拉取所有路线（任何一条失败都忽略，不阻塞）
+    async function fetchAllRoutes(){
+      try{
+        routeBase = await routeByCoords([[start.lon,start.lat],[wp.lon,wp.lat],[end.lon,end.lat]]);
+      }catch(e){ showError('主路线获取失败'); throw e; }
+
+      // HZMB 珠海口岸（确保“江门→珠海口岸→韦竣”）
+      try{
+        const HZMB_ZHUHAI = [113.577903, 22.207450];
+        leg0HZMB = await routeByCoords([[start.lon,start.lat], HZMB_ZHUHAI, [wp.lon,wp.lat]]);
+      }catch(e){ leg0HZMB = null; }
+
+      // 5 条香港段（via 点“锁路”）
+      leg1Alts = [];
+      const pushAlt = async (viaList)=>{
+        try{
+          const geom = await routeByCoords([[wp.lon,wp.lat], ...viaList, [end.lon,end.lat]]);
+          if (geom) leg1Alts.push(geom);
+        }catch(_){ /* 忽略单条失败 */ }
+      };
+
+      const TL_TUNNEL = [114.009306, 22.441300];      // geo:22.441300,114.009306?z=19 香港青山公路屏山段
+      const TSING_SHA  = [114.127194, 22.320833]; // 青沙公路 geo:22.320833,114.127194?z=18
+      const TM_ROAD    = [114.013701, 22.364947];     // 屯门公路 geo:22.364947,114.013701?z=19
+      const CHING_CHEUNG= [114.144664, 22.340210];// 呈祥道
+      const LUNG_CHEUNG= [114.168358, 22.341357];     // 龙翔道 geo:22.341357,114.168358?z=19
+      const CWB_RD     = [114.212365, 22.333716];   // 清水湾道 geo:22.333716,114.212365?z=19
+      const SAU_MAU_PING = [114.215554, 22.332582]; // 新清水湾/秀茂坪 geo:22.332582,114.215554?z=19
+      const LIN_TAK    = [114.239381, 22.312892]; // 连德道 geo:22.312892,114.239381?z=19
+      const HING_TIN  = [114.237548, 22.310385];     // 慶田街 geo:22.310385,114.237548?z=19
+      const ON_TIN_ST  = [114.2353, 22.3075];     // 安田街
+      const TSUEN_WAN  = [114.108709, 22.370528];   // 荃湾路代表 geo:22.370528,114.108709?z=18
+      const W_KOW_CORR = [114.147482, 22.335309];     // 西九龙走廊 geo:22.335309,114.147482?z=19
+      const E_KOW_CORR = [114.187444, 22.315082];   // 东九龙走廊 geo:22.315082,114.187444?z=17
+      const KTBYPASS   = [114.206336,22.320930];  // 观塘绕道 geo:22.320930,114.206336?z=17
+      const LEI_YUE_MUN= [114.234722,22.303889];  // 鲤鱼门道
+      const KO_CHIU    = [114.240314,22.295312];  // 高超道 geo:22.295312,114.240314?z=19
+
+      await pushAlt([TL_TUNNEL, TSING_SHA]); // 1) 青朗 → 青沙
+    //   await pushAlt([TM_ROAD, LUNG_CHEUNG]); // 2) 屯门 → 龙翔
+    //   await pushAlt([TL_TUNNEL, LUNG_CHEUNG]); // 3) 青朗 → 龙翔
+      await pushAlt([TSUEN_WAN, CHING_CHEUNG, LUNG_CHEUNG, CWB_RD,SAU_MAU_PING, LIN_TAK, HING_TIN]); // 4)
+      await pushAlt([TSUEN_WAN, W_KOW_CORR]); // 5)
+    }
+
+    function drawRoutes(){
+      ensureSources();
+      map.getSource('route-main').setData({ type:'Feature', geometry: routeBase });
+      if (leg0HZMB) map.getSource('route-leg0hzmb').setData({ type:'Feature', geometry: leg0HZMB });
+
+      const ids=['route-alt1','route-alt2','route-alt3','route-alt4','route-alt5'];
+      ids.forEach((id,i)=>{
+        const g = leg1Alts[i];
+        if (g) map.getSource(id).setData({ type:'Feature', geometry: g });
+      });
+
+      // 视野包络
+      const coords = routeBase.coordinates;
+      const b = new mapboxgl.LngLatBounds(coords[0], coords[0]);
+      coords.forEach(c=>b.extend(c));
+      if (leg0HZMB) leg0HZMB.coordinates.forEach(c=>b.extend(c));
+      leg1Alts.forEach(g=>g.coordinates.forEach(c=>b.extend(c)));
+      map.fitBounds(b, { padding: 60, duration: 1000 });
+    }
+
+    // —— 和后端通讯 —— //
+    async function sendRoutesToBackendMulti(){
+      const res = await fetch('/load_routes', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({
+          base_full: routeBase.coordinates,
+          leg0_hzmb: leg0HZMB ? leg0HZMB.coordinates : null,
+          leg1_alts: leg1Alts.map(g => g.coordinates),
+          speed_kmh: Number($('speed').value),
+          dt_s: Number($('dt').value)
+        })
+      });
+      if(!res.ok) throw new Error('/load_routes 调用失败');
+      $('backendMode').textContent='多路线';
+      $('backendMode').classList.remove('warn'); $('backendMode').classList.add('ok');
+    }
+
+    async function sendRouteToBackendLegacy(){
+      const res = await fetch('/load_route', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({
+          coords: routeBase.coordinates,
+          speed_kmh: Number($('speed').value),
+          dt_s: Number($('dt').value)
+        })
+      });
+      if(!res.ok) throw new Error('/load_route 调用失败');
+      $('backendMode').textContent='单路线（兼容模式）';
+      $('backendMode').classList.remove('ok'); $('backendMode').classList.add('warn');
+    }
+
+    async function initBackend(){
+      clearError();
+      try{
+        await sendRoutesToBackendMulti();
+      }catch(e){
+        showError('多路线接口不可用，已回退为单路线。原因：' + e.message);
+        await sendRouteToBackendLegacy();
+      }
+      await fetch('/init_multi', { method:'POST' });
+    }
+
+    // —— 表格渲染 —— //
+    function computeRowOffsets(trucks, spacing_m=12){
+      const groups=new Map(); const keyOf=(t)=>`${t.lon?.toFixed(5)},${t.lat?.toFixed(5)}`;
+      trucks.forEach((t,idx)=>{ if(t.lon==null) return; const k=keyOf(t); if(!groups.has(k)) groups.set(k,[]); groups.get(k).push(idx); });
+      const offsets=new Array(trucks.length).fill([0,0]);
+      for (const [,idxs] of groups.entries()){
+        const n=idxs.length;
+        for (let i=0;i<n;i++){ const delta=(i-(n-1)/2)*spacing_m; offsets[idxs[i]]=[delta,0]; }
+      }
+      return offsets;
+    }
+    function formatSimTime(sec){ if(sec==null||isNaN(sec)) return '-'; const day=Math.floor(sec/(24*3600)); const inDay=sec-day*24*3600; const hh=Math.floor(inDay/3600).toString().padStart(2,'0'); const mm=Math.floor((inDay%3600)/60).toString().padStart(2,'0'); return `Day ${day+1} ${hh}:${mm}`; }
+    function fmtDuration(sec){ if(!sec||sec<=0) return '00:00:00'; const h=Math.floor(sec/3600),m=Math.floor((sec%3600)/60),s=Math.floor(sec%60); return `${h.toString().padStart(2,'0')}:${m.toString().padStart(2,'0')}:${s.toString().padStart(2,'0')}`; }
+    const fmtKmh=(v)=> (v!=null? v.toFixed(1): '-');
+
+    function updateTable(snap){
+      const tbody=$('truckTbody'); const dt_s=snap.dt_s;
+      snap.trucks.forEach(t=>{
+        const id=t.id;
+        if(!telem.has(id)){ telem.set(id,{ lastLon:t.lon,lastLat:t.lat,lastStatus:t.status,curKmh:0,sumKm:0,sumS_enroute:0,waitS:0,arrivalS:null,finishS:null,avgKmh:0 }); }
+        const rec=telem.get(id);
+        let dKm=0; if(rec.lastLon!=null && t.lon!=null){ dKm=kmBetween(rec.lastLon,rec.lastLat,t.lon,t.lat); }
+        if(t.status==='enroute'){ rec.sumKm+=dKm; rec.sumS_enroute+=dt_s; rec.curKmh=dKm/(dt_s/3600); } else { rec.curKmh=0; }
+        if(t.status==='waiting'){ rec.waitS+=dt_s; }
+        if(t.status==='unloading' && rec.arrivalS==null){ rec.arrivalS=snap.sim_time_s; }
+        if(t.status==='done' && rec.finishS==null){ rec.finishS=snap.sim_time_s; }
+        rec.avgKmh = rec.sumS_enroute>0 ? (rec.sumKm/(rec.sumS_enroute/3600)) : 0;
+        rec.lastLon=t.lon; rec.lastLat=t.lat; rec.lastStatus=t.status;
+      });
+
+      const rows=[]; const sorted=[...snap.trucks].sort((a,b)=>a.depart_time_s-b.depart_time_s || a.id-b.id);
+      sorted.forEach(t=>{
+        const rec=telem.get(t.id)||{};
+        rows.push(`<tr>
+          <td class="td-center">${t.id}</td>
+          <td>${formatSimTime(t.depart_time_s)}</td>
+          <td>${fmtKmh(rec.curKmh||0)}</td>
+          <td>${fmtKmh(rec.avgKmh||0)}</td>
+          <td>${fmtDuration(rec.waitS||0)}</td>
+          <td>${rec.arrivalS!=null?formatSimTime(rec.arrivalS):'-'}</td>
+          <td>${t.unload_time_s!=null?fmtDuration(t.unload_time_s):'-'}</td>
+          <td>${rec.finishS!=null?formatSimTime(rec.finishS):'-'}</td>
+        </tr>`);
+      });
+      tbody.innerHTML=rows.join('');
+    }
+
+    async function tick(){
+      const r = await fetch('/step', { method:'POST' });
+      if(!r.ok){ showError('/step 调用失败'); return; }
+      const data = await r.json();
+      if (!data.ok){ showError('后端返回 ok:false'); return; }
+      clearError();
+
+      const sim=data.sim_time_s; const day=Math.floor(sim/(24*3600)); const inDay=sim-day*24*3600;
+      const hh=Math.floor(inDay/3600).toString().padStart(2,'0'); const mm=Math.floor((inDay%3600)/60).toString().padStart(2,'0');
+      $('simtime').innerText=`时间：Day ${day+1} ${hh}:${mm}`;
+      $('counts').innerText=`车辆：总 ${data.trucks.length} 辆`;
+
+      updateTable(data);
+
+      const offsets=computeRowOffsets(data.trucks,12);
+      data.trucks.forEach((t,idx)=>{
+        const id=t.id;
+        if(t.status==='scheduled'){ if(truckMarkers.has(id)){ const m=truckMarkers.get(id); m.marker.remove(); truckMarkers.delete(id); } return; }
+        if(t.lon==null) return;
+        const color=statusColor(t.status); const gid=`g-${id}`;
+        const [dx,dy]=offsets[idx]; const [lonOff,latOff]=lngLatOffset(t.lon,t.lat,dx,dy);
+        if(!truckMarkers.has(id)){
+          const el=document.createElement('div'); el.innerHTML=truckSVG(color,gid); el.style.transform='translate(-16px,-16px) rotate(0deg)';
+          const marker=new mapboxgl.Marker({element:el, rotationAlignment:'map'}).setLngLat([lonOff,latOff]).addTo(map);
+          truckMarkers.set(id,{marker,el,lastStatus:t.status,gid});
+        }else{
+          const obj=truckMarkers.get(id);
+          if(obj.lastStatus!==t.status){ obj.el.innerHTML=truckSVG(color,obj.gid); obj.lastStatus=t.status; }
+          obj.marker.setLngLat([lonOff,latOff]);
+          obj.el.style.transform=`translate(-16px,-16px) rotate(${t.bearing||0}deg)`;
+        }
+      });
+    }
+
+    // 交互
+    $('apply').addEventListener('click', async ()=>{
+      await fetch('/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+        speed_kmh:Number($('speed').value), dt_s:Number($('dt').value)
+      })});
+    });
+    $('reset').addEventListener('click', ()=>{ if(timer) clearInterval(timer); location.reload(); });
+
+    // 启动流程
+    map.on('load', async ()=>{
+      try{
+        await fetchPOIs();
+        addPOIMarkers();
+        await fetchAllRoutes();
+        ensureSources();
+        drawRoutes();
+        await initBackend();          // 尝试多路线；失败回退单路线
+        timer = setInterval(tick, 120);
+      }catch(e){
+        console.error(e);
+        showError('初始化失败：' + e.message);
+        alert('初始化失败：' + e.message);
+      }
+    });
+  </script>
+</body>
+</html>

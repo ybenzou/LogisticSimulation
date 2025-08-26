@@ -1,0 +1,401 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>线路全点位标注（含表格/筛选/选取/导出）</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <link href="https://api.mapbox.com/mapbox-gl-js/v3.5.1/mapbox-gl.css" rel="stylesheet" />
+  <script src="https://api.mapbox.com/mapbox-gl-js/v3.5.1/mapbox-gl.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@turf/turf@7/turf.min.js"></script>
+  <style>
+    html,body {margin:0;height:100%}
+    #map {position:absolute;inset:0}
+    .panel {
+      position:absolute;top:12px;left:12px;z-index:10;
+      background:rgba(255,255,255,.98);border:1px solid #e5e7eb;border-radius:12px;
+      padding:10px 12px;max-width:640px;font:13px/1.45 system-ui,Segoe UI,Roboto
+    }
+    .panel h1{margin:0 0 6px;font-size:16px}
+    .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0}
+    .panel select,.panel input{padding:6px 8px;border:1px solid #e5e7eb;border-radius:8px}
+    .panel button{padding:6px 10px;border:0;border-radius:8px;background:#0b5fff;color:#fff;font-weight:700;cursor:pointer}
+    .panel button.gray{background:#111}
+    .badge{display:inline-block;padding:2px 6px;border-radius:6px;background:#ecfdf5;color:#047857;font-weight:700;font-size:11px}
+    .note{font-size:12px;color:#555}
+    .poi-chip{
+      background:#fff;border:2px solid #111;border-radius:8px;padding:6px 8px;
+      box-shadow:0 3px 10px rgba(0,0,0,.22);white-space:nowrap;line-height:1.25;
+      font-size:12px;font-weight:800;color:#111
+    }
+    .poi-chip .coord{font-weight:600;font-size:11px;color:#374151}
+    .poi-start{border-color:#16a34a}.poi-wp{border-color:#f59e0b}.poi-end{border-color:#ef4444}
+    .table-wrap{max-height:40vh;overflow:auto;border:1px solid #e5e7eb;border-radius:8px;margin-top:8px}
+    table{ width:100%; border-collapse:collapse; font-size:12px }
+    thead th{position:sticky;top:0;background:#f3f4f6;z-index:1;text-align:left;padding:6px 8px;border-bottom:1px solid #e5e7eb}
+    tbody td{padding:6px 8px;border-bottom:1px solid #f1f5f9;white-space:nowrap;vertical-align:middle}
+    tbody tr.sel td{background:#ecfdf5}
+    .mini{font-size:11px;color:#666}
+  </style>
+</head>
+<body>
+  <div id="map"></div>
+
+  <div class="panel">
+    <h1>线路全点位标注</h1>
+    <div class="row">
+      <span>缓存：</span><span id="cacheStat" class="badge">检测中…</span>
+      <button id="btnRebuild">重建（读缓存优先）</button>
+      <button id="btnClear" class="gray">清空缓存</button>
+      <button id="btnExportCache" class="gray">导出缓存</button>
+      <label for="fileImport" class="panel button gray" style="cursor:pointer">导入缓存</label>
+      <input id="fileImport" type="file" accept="application/json" style="display:none" />
+    </div>
+
+    <div class="row">
+      <label>线路筛选</label>
+      <select id="routeFilter"></select>
+      <label>采样步长</label>
+      <input id="stride" type="number" min="1" value="1" step="1" style="width:80px" />
+      <button id="btnApply" class="gray">应用</button>
+      <span class="mini">步长=1 表示每一个坐标点；增大可减少渲染量</span>
+    </div>
+
+    <div class="row">
+      <button id="btnExportSel">导出已选 CSV</button>
+      <button id="btnClearSel" class="gray">清空选中</button>
+      <span id="selCount" class="mini">已选 0</span>
+    </div>
+
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>#</th><th>线路</th><th>Idx</th><th>纬度</th><th>经度</th><th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="ptTable"></tbody>
+      </table>
+    </div>
+
+    <div class="note">提示：点击地图上的蓝色小点也可选中/取消（选中会变绿色，同时表格高亮）。</div>
+  </div>
+
+  <script>
+    // ===== Mapbox token =====
+    mapboxgl.accessToken = 'pk.eyJ1IjoieXVhbmJlbiIsImEiOiJjbWViMHpnN3YweTdiMmpweGZmY3hwbGFoIn0.0vk5_ytautxcn_uXeUQoDA';
+
+    // ===== Map =====
+    const map = new mapboxgl.Map({
+      container:'map',
+      style:'mapbox://styles/mapbox/navigation-day-v1',
+      center:[114.05,22.42], zoom:9
+    });
+
+    // ===== Cache helpers =====
+    const CACHE_KEY='graphRouteCacheV1';
+    const readCache=()=>{try{return JSON.parse(localStorage.getItem(CACHE_KEY)||'{}')}catch{return{}}};
+    const writeCache=(o)=>localStorage.setItem(CACHE_KEY,JSON.stringify(o));
+    const clearCache=()=>{localStorage.removeItem(CACHE_KEY);updateCacheBadge()};
+    function updateCacheBadge(){
+      const n=Object.keys(readCache()).length, el=document.getElementById('cacheStat');
+      if(n>0){el.textContent=`${n} 条`; el.style.background='#ecfdf5'; el.style.color='#047857';}
+      else {el.textContent='无'; el.style.background='#fff7ed'; el.style.color='#9a3412';}
+    }
+
+    // ===== POIs (start/wp/end) =====
+    const NODES = {
+      start:{id:'start', name:'江门工厂', lon:113.082000, lat:22.573000},
+      wp   :{id:'wp',    name:'韦竣中转', lon:113.988739, lat:22.428907}, // 你指定
+      end  :{id:'end',   name:'蓝田终点', lon:114.237200, lat:22.306700}
+    };
+    async function patchPOIs(){
+      try{
+        const r=await fetch('/pois'); const d=await r.json();
+        if(d?.ok && Array.isArray(d.pois) && d.pois.length>=3){
+          const s=d.pois[0], w=d.pois[1], e=d.pois[2];
+          NODES.start.lon=s.lon; NODES.start.lat=s.lat; NODES.start.name=s.name||NODES.start.name;
+          // wp 保持你固定值
+          NODES.end.lon=e.lon; NODES.end.lat=e.lat; NODES.end.name=e.name||NODES.end.name;
+        }
+      }catch{}
+    }
+    function addPoiChips(){
+      const add=(n,klass)=>{
+        const el=document.createElement('div'); el.className=`poi-chip ${klass}`;
+        el.innerHTML=`<div class="name">${n.name}</div><div class="coord">${(+n.lon).toFixed(6)}, ${(+n.lat).toFixed(6)}</div>`;
+        new mapboxgl.Marker({element:el,anchor:'bottom'}).setLngLat([n.lon,n.lat]).addTo(map);
+      };
+      add(NODES.start,'poi-start'); add(NODES.wp,'poi-wp'); add(NODES.end,'poi-end');
+    }
+
+    // ===== Anchors for edges =====
+    const A = {
+      hzmb:[113.577903,22.207450],         // 港珠澳·珠海口岸
+      sz_bay:[113.954000,22.512400],       // 深圳湾口岸（近似）
+
+      tl_tunnel:[114.009306,22.441300],    // 青山公路·屏山段
+      tsing_sha:[114.127194,22.320833],    // 青沙公路
+      tsuen_wan:[114.108709,22.370528],    // 荃湾路
+      ching_cheung:[114.144664,22.340210], // 呈祥道
+      lung_cheung:[114.168358,22.341357],  // 龙翔道
+      cwb:[114.212365,22.333716],          // 清水湾道
+      sau_mau_ping:[114.215554,22.332582], // 新清水湾/秀茂坪
+      lin_tak:[114.239381,22.312892],      // 连德道
+      hing_tin:[114.237548,22.310385],     // 庆田街
+      w_kow:[114.147482,22.335309]         // 西九龙走廊
+    };
+
+    // ===== Edge definitions =====
+    const EDGE_LIST = [
+      { id:'base_full', label:'主线 江门→韦竣→蓝田', seq:() => [[NODES.start.lon,NODES.start.lat],[NODES.wp.lon,NODES.wp.lat],[NODES.end.lon,NODES.end.lat]] },
+
+      { id:'leg0_hzmb',  label:'江门→（港珠澳）→韦竣', seq:() => [[NODES.start.lon,NODES.start.lat], A.hzmb, [NODES.wp.lon,NODES.wp.lat]] },
+      { id:'leg0_szbay', label:'江门→（深圳湾）→韦竣', seq:() => [[NODES.start.lon,NODES.start.lat], A.sz_bay,[NODES.wp.lon,NODES.wp.lat]] },
+
+      { id:'leg1_tl_tsing', label:'韦竣→屏山段→青沙→蓝田',
+        seq:() => [[NODES.wp.lon,NODES.wp.lat], A.tl_tunnel, A.tsing_sha, [NODES.end.lon,NODES.end.lat]] },
+      { id:'leg1_tw_chain', label:'韦竣→荃湾→呈祥→龙翔→清水湾→秀茂坪→连德→庆田→蓝田',
+        seq:() => [[NODES.wp.lon,NODES.wp.lat], A.tsuen_wan, A.ching_cheung, A.lung_cheung, A.cwb, A.sau_mau_ping, A.lin_tak, A.hing_tin, [NODES.end.lon,NODES.end.lat]] },
+      { id:'leg1_tw_wkow',  label:'韦竣→荃湾→西九龙→蓝田',
+        seq:() => [[NODES.wp.lon,NODES.wp.lat], A.tsuen_wan, A.w_kow, [NODES.end.lon,NODES.end.lat]] }
+    ];
+
+    // ===== Directions with localStorage cache =====
+    const roundedKey=(coords)=>coords.map(([x,y])=>`${x.toFixed(6)},${y.toFixed(6)}`).join(';');
+    async function dirWithCache(coords){
+      const key=roundedKey(coords), cache=readCache();
+      if(cache[key]) return cache[key];
+      const path=coords.map(c=>`${c[0]},${c[1]}`).join(';');
+      const url=new URL(`https://api.mapbox.com/directions/v5/mapbox/driving-traffic/${path}`);
+      url.searchParams.set('geometries','geojson'); url.searchParams.set('overview','full'); url.searchParams.set('access_token', mapboxgl.accessToken);
+      const res=await fetch(url.toString()); if(!res.ok) throw new Error('Directions 请求失败');
+      const json=await res.json(); if(!json.routes?.length) throw new Error('Directions 返回空');
+      const geom=json.routes[0].geometry; cache[key]=geom; writeCache(cache); updateCacheBadge(); return geom;
+    }
+
+    // ===== Map sources/layers =====
+    function ensureLayers(){
+      if(!map.getSource('edges')){
+        map.addSource('edges',{type:'geojson',data:{type:'FeatureCollection',features:[]}})
+        map.addLayer({id:'edges-line',type:'line',source:'edges',
+          layout:{'line-cap':'round','line-join':'round'},
+          paint:{'line-width':6,'line-color':'#0b5fff'}});
+      }
+      if(!map.getSource('route-pts')){
+        map.addSource('route-pts',{type:'geojson',data:{type:'FeatureCollection',features:[]}});
+        map.addLayer({id:'route-pts',type:'circle',source:'route-pts',
+          paint:{'circle-radius':3,'circle-color':'#0b5fff','circle-stroke-width':0.5,'circle-stroke-color':'#fff'}});
+      }
+      if(!map.getSource('sel-pts')){
+        map.addSource('sel-pts',{type:'geojson',data:{type:'FeatureCollection',features:[]}});
+        map.addLayer({id:'sel-pts',type:'circle',source:'sel-pts',
+          paint:{'circle-radius':4,'circle-color':'#10b981','circle-stroke-width':1,'circle-stroke-color':'#065f46'}});
+      }
+    }
+
+    function fitTo(fc){
+      let b=null; fc.features.forEach(f=>{
+        if(f.geometry.type==='LineString'){
+          f.geometry.coordinates.forEach(([x,y])=>{
+            b? b.extend([x,y]) : b=new mapboxgl.LngLatBounds([x,y],[x,y]);
+          })
+        }
+      });
+      if(b) map.fitBounds(b,{padding:60,duration:800});
+    }
+
+    // ===== Build all routes, gather points =====
+    let ROUTES=[]; // [{id,label,geom:{type:'LineString',coordinates:[...]}}]
+    async function buildRoutes(){
+      ROUTES=[];
+      const feats=[];
+      for(const ed of EDGE_LIST){
+        const coords = ed.seq();
+        const geom = await dirWithCache(coords);
+        ROUTES.push({ id:ed.id, label:ed.label, geom });
+        feats.push(turf.feature(geom,{id:ed.id,label:ed.label}));
+      }
+      const fc = turf.featureCollection(feats);
+      map.getSource('edges').setData(fc);
+      fitTo(fc);
+      populateRouteFilter();
+    }
+
+    function populateRouteFilter(){
+      const sel = document.getElementById('routeFilter');
+      sel.innerHTML='';
+      const optAll = document.createElement('option'); optAll.value='ALL'; optAll.textContent='全部线路';
+      sel.appendChild(optAll);
+      ROUTES.forEach(r=>{
+        const o=document.createElement('option');
+        o.value=r.id; o.textContent=`${r.id}（${r.label}）`;
+        sel.appendChild(o);
+      });
+      sel.value='ALL';
+    }
+
+    // ===== Points build / table render =====
+    let ALL_POINTS=[];     // 全部点 [{rid,rname,idx,lon,lat}]
+    let VIEW_POINTS=[];    // 根据筛选/步长显示的点
+    const SELECTED = new Set(); // key: rid#idx
+
+    function rebuildAllPoints(){
+      ALL_POINTS=[];
+      for(const r of ROUTES){
+        const coords=r.geom.coordinates;
+        for(let i=0;i<coords.length;i++){
+          const [lon,lat]=coords[i];
+          ALL_POINTS.push({ rid:r.id, rname:r.label, idx:i, lon, lat });
+        }
+      }
+    }
+
+    function applyFilterAndStride(){
+      const rid = document.getElementById('routeFilter').value || 'ALL';
+      const stride = Math.max(1, parseInt(document.getElementById('stride').value || '1',10));
+      VIEW_POINTS=[];
+      let count=0;
+      for(const p of ALL_POINTS){
+        if(rid!=='ALL' && p.rid!==rid) continue;
+        if(p.idx % stride !== 0) continue;
+        VIEW_POINTS.push(p);
+        count++;
+      }
+      // 更新地图点源
+      const pts = VIEW_POINTS.map(p => turf.point([p.lon,p.lat], {rid:p.rid,idx:p.idx}));
+      map.getSource('route-pts').setData(turf.featureCollection(pts));
+      refreshSelectedLayer();
+      renderTable();
+    }
+
+    function refreshSelectedLayer(){
+      // 只显示当前可见集合中被选中的点
+      const feats=[];
+      for(const p of VIEW_POINTS){
+        const key=`${p.rid}#${p.idx}`;
+        if(SELECTED.has(key)){
+          feats.push(turf.point([p.lon,p.lat], {rid:p.rid,idx:p.idx}));
+        }
+      }
+      map.getSource('sel-pts').setData(turf.featureCollection(feats));
+      document.getElementById('selCount').textContent=`已选 ${SELECTED.size}`;
+      // 表格高亮
+      const rows = document.querySelectorAll('#ptTable tr');
+      rows.forEach(tr=>{
+        const key=tr.getAttribute('data-key');
+        if(SELECTED.has(key)) tr.classList.add('sel'); else tr.classList.remove('sel');
+      });
+    }
+
+    function renderTable(){
+      const tb=document.getElementById('ptTable');
+      const rows=[];
+      let n=0;
+      for(const p of VIEW_POINTS){
+        const key=`${p.rid}#${p.idx}`;
+        rows.push(`<tr data-key="${key}">
+          <td>${++n}</td>
+          <td title="${p.rname}">${p.rid}</td>
+          <td>${p.idx}</td>
+          <td>${p.lat.toFixed(6)}</td>
+          <td>${p.lon.toFixed(6)}</td>
+          <td>
+            <button class="loc" data-x="${p.lon}" data-y="${p.lat}">定位</button>
+            <button class="sel" data-key="${key}">${SELECTED.has(key)?'取消':'选取'}</button>
+            <button class="cpy" data-val="${p.lat.toFixed(6)},${p.lon.toFixed(6)}">复制</button>
+          </td>
+        </tr>`);
+      }
+      tb.innerHTML=rows.join('');
+      // 绑定事件
+      tb.querySelectorAll('button.loc').forEach(b=>{
+        b.onclick=()=>{ const x=+b.getAttribute('data-x'), y=+b.getAttribute('data-y'); map.easeTo({center:[x,y], zoom:14}); };
+      });
+      tb.querySelectorAll('button.sel').forEach(b=>{
+        b.onclick=()=>{
+          const key=b.getAttribute('data-key');
+          if(SELECTED.has(key)) SELECTED.delete(key); else SELECTED.add(key);
+          refreshSelectedLayer(); renderTable();
+        };
+      });
+      tb.querySelectorAll('button.cpy').forEach(b=>{
+        b.onclick=()=>{
+          const v=b.getAttribute('data-val');
+          navigator.clipboard?.writeText(v);
+          b.textContent='已复制'; setTimeout(()=>b.textContent='复制',1000);
+        };
+      });
+      // 行高亮
+      refreshSelectedLayer();
+    }
+
+    // 点击地图上的点进行选取/取消
+    function bindMapClick(){
+      map.on('click','route-pts', (e)=>{
+        if(!e.features?.length) return;
+        const f=e.features[0];
+        const rid=f.properties.rid, idx=f.properties.idx;
+        const key=`${rid}#${idx}`;
+        if(SELECTED.has(key)) SELECTED.delete(key); else SELECTED.add(key);
+        refreshSelectedLayer(); renderTable();
+      });
+      map.on('mouseenter','route-pts', ()=> map.getCanvas().style.cursor='pointer');
+      map.on('mouseleave','route-pts', ()=> map.getCanvas().style.cursor='');
+    }
+
+    // ===== Export selected CSV =====
+    function exportSelectedCSV(){
+      // 保留 rid, rname, idx, lat, lon
+      const header='route_id,route_name,idx,lat,lon\n';
+      const rid2name={}; ROUTES.forEach(r=>rid2name[r.id]=r.label);
+      const lines=[];
+      for(const key of SELECTED){
+        const [rid, idxStr]=key.split('#'); const idx=parseInt(idxStr,10);
+        // 在 ALL_POINTS 找该点（更快可做哈希，这里足够快）
+        const p = ALL_POINTS.find(q=>q.rid===rid && q.idx===idx);
+        if(p){ lines.push(`${rid},"${rid2name[rid]||''}",${idx},${p.lat},${p.lon}`); }
+      }
+      const blob=new Blob([header+lines.join('\n')],{type:'text/csv;charset=utf-8'});
+      const url=URL.createObjectURL(blob); const a=document.createElement('a');
+      a.href=url; a.download='selected_nodes.csv'; a.click(); setTimeout(()=>URL.revokeObjectURL(url),1000);
+    }
+
+    // ===== UI wiring =====
+    document.getElementById('btnRebuild').onclick=async ()=>{
+      await patchPOIs();
+      ensureLayers();
+      addPoiChips();
+      await buildRoutes();
+      rebuildAllPoints();
+      applyFilterAndStride();
+    };
+    document.getElementById('btnApply').onclick=applyFilterAndStride;
+    document.getElementById('btnClear').onclick=()=>{ clearCache(); alert('已清空缓存'); };
+    document.getElementById('btnExportCache').onclick=()=>{
+      const data=readCache(); const blob=new Blob([JSON.stringify(data)],{type:'application/json;charset=utf-8'});
+      const url=URL.createObjectURL(blob); const a=document.createElement('a'); a.href=url; a.download='routes_cache_graph.json'; a.click();
+      setTimeout(()=>URL.revokeObjectURL(url),1000);
+    };
+    document.getElementById('fileImport').onchange=(ev)=>{
+      const f=ev.target.files[0]; if(!f) return;
+      const reader=new FileReader();
+      reader.onload=e=>{ try{ const obj=JSON.parse(e.target.result); writeCache(obj); updateCacheBadge(); alert('导入成功'); }catch(err){ alert('导入失败：'+err.message); } };
+      reader.readAsText(f,'utf-8');
+    };
+    document.getElementById('btnExportSel').onclick=exportSelectedCSV;
+    document.getElementById('btnClearSel').onclick=()=>{ SELECTED.clear(); refreshSelectedLayer(); renderTable(); };
+
+    // ===== Start =====
+    map.on('load', async ()=>{
+      updateCacheBadge();
+      await patchPOIs();
+      ensureLayers();
+      addPoiChips();
+      await buildRoutes();       // 获取并画出所有线路
+      rebuildAllPoints();        // 汇总所有坐标点
+      applyFilterAndStride();    // 默认步长=1，显示所有点
+      bindMapClick();            // 点图层可选取
+    });
+  </script>
+</body>
+</html>
